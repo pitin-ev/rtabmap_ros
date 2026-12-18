@@ -30,6 +30,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <rtabmap_slam/visibility.h>
 #include <rclcpp/rclcpp.hpp>
+#include <memory>
 
 #include <std_srvs/srv/empty.hpp>
 
@@ -325,6 +326,7 @@ private:
 	std::string groundTruthBaseFrameId_;
 	std::string configPath_;
 	std::string databasePath_;
+	bool fixedLocalizationDatabase_ = false;
 
 	double tfDelay;
 	double tfTolerance;
@@ -482,7 +484,7 @@ private:
 	message_filters::Subscriber<nav_msgs::msg::Odometry> interOdomSyncSub_;
 	message_filters::Subscriber<rtabmap_msgs::msg::OdomInfo> interOdomInfoSyncSub_;
 	typedef message_filters::sync_policies::ExactTime<nav_msgs::msg::Odometry, rtabmap_msgs::msg::OdomInfo> MyExactInterOdomSyncPolicy;
-	message_filters::Synchronizer<MyExactInterOdomSyncPolicy> * interOdomSync_;
+	std::unique_ptr<message_filters::Synchronizer<MyExactInterOdomSyncPolicy>> interOdomSync_;
 
 	bool stereoToDepth_;
 	bool odomSensorSync_;

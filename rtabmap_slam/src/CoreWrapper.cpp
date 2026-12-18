@@ -90,6 +90,11 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include "rtabmap_conversions/MsgConversion.h"
 
+#include <algorithm>
+#include <filesystem>
+#include <iterator>
+#include <stdexcept>
+
 #ifdef PRE_ROS_JAZZY
 namespace rclcpp {
 	rmw_qos_profile_t ServicesQoS() {return rmw_qos_profile_services_default;}
@@ -100,6 +105,22 @@ namespace rclcpp {
 using namespace rtabmap;
 
 namespace rtabmap_slam {
+
+namespace {
+constexpr char kFixedLocalizationDatabase[] = "fixed_localization_database";
+
+const std::string kFixedDatabaseParameters[] = {
+	Parameters::kMemIncrementalMemory(),
+	Parameters::kMemLocalizationDataSaved(),
+	Parameters::kDbSqlite3InMemory()
+};
+
+bool isFixedDatabaseParameter(const std::string & key)
+{
+	return std::find(std::begin(kFixedDatabaseParameters), std::end(kFixedDatabaseParameters), key) !=
+			std::end(kFixedDatabaseParameters);
+}
+}
 
 CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 		Node("rtabmap", options),
@@ -136,7 +157,6 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 		mapToOdom_(rtabmap::Transform::getIdentity()),
 		transformThread_(0),
 		tfThreadRunning_(false),
-		interOdomSync_(0),
 		stereoToDepth_(false),
 		odomSensorSync_(false),
 		rate_(Parameters::defaultRtabmapDetectionRate()),
@@ -167,8 +187,29 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 	tfTolerance = 0.1; // 100 ms
 	std::string odomFrameIdInit;
 
+	const auto & overrides = get_node_parameters_interface()->get_parameter_overrides();
+	const auto fixedOverride = overrides.find(kFixedLocalizationDatabase);
+	fixedLocalizationDatabase_ = fixedOverride != overrides.end() && fixedOverride->second.get<bool>();
+	rcl_interfaces::msg::ParameterDescriptor readOnly;
+	readOnly.read_only = true;
 	configPath_ = this->declare_parameter("config_path", configPath_);
-	databasePath_ = this->declare_parameter("database_path", databasePath_);
+	if(fixedLocalizationDatabase_)
+	{
+		const auto pathOverride = overrides.find("database_path");
+		databasePath_ = pathOverride == overrides.end()?std::string():pathOverride->second.get<std::string>();
+		const std::filesystem::path path(databasePath_);
+		std::error_code error;
+		if(databasePath_.find('\0') != std::string::npos || !path.is_absolute() || path.extension() != ".db" ||
+				!std::filesystem::is_regular_file(path, error))
+		{
+			throw std::runtime_error("fixed_localization_database requires an existing absolute database_path to a regular .db file");
+		}
+	}
+	else
+	{
+		databasePath_ = this->declare_parameter("database_path", databasePath_);
+		this->declare_parameter(kFixedLocalizationDatabase, false, readOnly, true);
+	}
 
 	frameId_ = this->declare_parameter("frame_id", frameId_);
 	this->get_parameter_or("odom_frame_id", odomFrameId_, odomFrameId_); // set to use odom from TF, ros2: declared later in CommonDataSubscriber
@@ -309,13 +350,16 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 	localPathNodesPub_ = this->create_publisher<rtabmap_msgs::msg::Path>("local_path_nodes", 1);
 
 	configPath_ = uReplaceChar(configPath_, '~', UDirectory::homeDir());
-	databasePath_ = uReplaceChar(databasePath_, '~', UDirectory::homeDir());
+	if(!fixedLocalizationDatabase_)
+	{
+		databasePath_ = uReplaceChar(databasePath_, '~', UDirectory::homeDir());
+	}
 #ifndef _WIN32
 	if(configPath_.size() && configPath_.at(0) != '/')
 	{
 		configPath_ = UDirectory::currentDir(true) + configPath_;
 	}
-	if(databasePath_.size() && databasePath_.at(0) != '/')
+	if(!fixedLocalizationDatabase_ && databasePath_.size() && databasePath_.at(0) != '/')
 	{
 		databasePath_ = UDirectory::currentDir(true) + databasePath_;
 	}
@@ -358,11 +402,19 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 		RCLCPP_WARN(get_logger(), "Node paused... don't forget to call service \"resume\" to start rtabmap.");
 	}
 
-	const std::map<std::string, rclcpp::ParameterValue> & overrides = this->get_node_parameters_interface()->get_parameter_overrides();
 	for(ParametersMap::iterator iter=allParameters.begin(); iter!=allParameters.end(); ++iter)
 	{
+		const auto override = overrides.find(iter->first);
+		if(fixedLocalizationDatabase_ && isFixedDatabaseParameter(iter->first))
+		{
+			if(override != overrides.end())
+			{
+				parameters_[iter->first] = override->second.get<std::string>();
+			}
+			continue;
+		}
 		std::string vStr = this->declare_parameter(iter->first, iter->second);
-		if(overrides.find(iter->first) != overrides.end())
+		if(override != overrides.end())
 		{
 			RCLCPP_INFO(this->get_logger(), "Setting RTAB-Map parameter \"%s\"=\"%s\" (rosparam)", iter->first.c_str(), vStr.c_str());
 
@@ -393,8 +445,9 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 	}
 	
 	char ** argv = new char*[argList.size()];
-	bool deleteDbOnStart = false;
-	deleteDbOnStart = this->declare_parameter("delete_db_on_start", deleteDbOnStart);
+	rcl_interfaces::msg::ParameterDescriptor deleteDescriptor;
+	deleteDescriptor.read_only = fixedLocalizationDatabase_;
+	bool deleteDbOnStart = this->declare_parameter("delete_db_on_start", false, deleteDescriptor);
 	for(unsigned int i=0; i<argList.size(); ++i)
 	{
 		argv[i] = &argList[i].at(0);
@@ -454,6 +507,24 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 
 	// Backward compatibility (MapsManager)
 	mapsManager_.backwardCompatibilityParameters(*this, parameters_);
+	if(fixedLocalizationDatabase_)
+	{
+		if(deleteDbOnStart)
+		{
+			throw std::runtime_error("fixed_localization_database is incompatible with delete_db_on_start or -d");
+		}
+		// 시작 설정 충돌은 거부함. DB에 저장된 과거 매핑 설정은 적용하지 않음.
+		for(const auto & key : kFixedDatabaseParameters)
+		{
+			bool enabled = false;
+			Parameters::parse(parameters_, key, enabled);
+			if(enabled)
+			{
+				throw std::runtime_error("fixed_localization_database requires " + key + "=false");
+			}
+			parameters_[key] = "false";
+		}
+	}
 
 	int gridSensor = Parameters::defaultGridSensor();
 	if((this->isSubscribedToScan2d() || this->isSubscribedToScan3d() || genScan_) && parameters_.find(Parameters::kGridSensor()) == parameters_.end())
@@ -565,7 +636,7 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 				if(get_parameter("subscribe_inter_odom_info", interOdomInfo))
 				{
 					RCLCPP_INFO(this->get_logger(), "Subscribe to inter odom + info messages");
-					interOdomSync_ = new message_filters::Synchronizer<MyExactInterOdomSyncPolicy>(MyExactInterOdomSyncPolicy(100), interOdomSyncSub_, interOdomInfoSyncSub_);
+					interOdomSync_ = std::make_unique<message_filters::Synchronizer<MyExactInterOdomSyncPolicy>>(MyExactInterOdomSyncPolicy(100), interOdomSyncSub_, interOdomInfoSyncSub_);
 					interOdomSync_->registerCallback(std::bind(&CoreWrapper::interOdomInfoCallback, this, std::placeholders::_1, std::placeholders::_2));
 					interOdomSyncSub_.subscribe(this, "inter_odom", RCLCPP_QOS(100, rclcpp::ReliabilityPolicy::SystemDefault));
 					interOdomInfoSyncSub_.subscribe(this, "inter_odom_info", RCLCPP_QOS(100, rclcpp::ReliabilityPolicy::SystemDefault));
@@ -625,6 +696,34 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 
 	// Init RTAB-Map
 	rtabmap_.init(parameters_, databasePath_);
+	if(fixedLocalizationDatabase_)
+	{
+		// init()에 반환값이 없고 연결 실패 상태에서도 Memory 객체와 URL이 남음.
+		const Memory * memory = rtabmap_.getMemory();
+		const std::string version = memory?memory->getDatabaseVersion():std::string();
+		if(!memory || memory->getDatabaseUrl() != databasePath_ || version.empty() || version == "0.0.0")
+		{
+			rtabmap_.close(false);
+			throw std::runtime_error("fixed_localization_database: RTAB-Map did not open the requested database");
+		}
+		if(memory->isIncremental() || memory->isLocalizationDataSaved())
+		{
+			rtabmap_.close(false);
+			throw std::runtime_error("fixed_localization_database: RTAB-Map is not in localization-only mode");
+		}
+		const auto & poses = rtabmap_.getLocalOptimizedPoses();
+		// isNull()은 무한대를 거르지 못하므로 서명을 읽은 양수 노드의 변환 원소 12개를 모두 검사함.
+		if(std::none_of(poses.begin(), poses.end(), [memory](const auto & pose) {
+				return pose.first > 0 && !pose.second.isNull() && memory->getSignature(pose.first);
+			}) ||
+			std::any_of(poses.begin(), poses.end(), [memory](const auto & pose) {
+				return pose.first > 0 && memory->getSignature(pose.first) && !cv::checkRange(pose.second.dataMatrix());
+			}))
+		{
+			rtabmap_.close(false);
+			throw std::runtime_error("fixed_localization_database: RTAB-Map loaded no usable map");
+		}
+	}
 
 	if(rtabmap_.getMemory())
 	{
@@ -663,17 +762,23 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 	// setup services
 	const std::string servicePrefix = get_name() + std::string("/");
 	updateSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "update_parameters", std::bind(&CoreWrapper::updateRtabmapCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	resetSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "reset", std::bind(&CoreWrapper::resetRtabmapCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
 	pauseSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "pause", std::bind(&CoreWrapper::pauseRtabmapCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
 	resumeSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "resume", std::bind(&CoreWrapper::resumeRtabmapCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	loadDatabaseSrv_ = this->create_service<rtabmap_msgs::srv::LoadDatabase>(servicePrefix + "load_database", std::bind(&CoreWrapper::loadDatabaseCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	triggerNewMapSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "trigger_new_map", std::bind(&CoreWrapper::triggerNewMapCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	backupDatabase_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "backup", std::bind(&CoreWrapper::backupDatabaseCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	detectMoreLoopClosuresSrv_ = this->create_service<rtabmap_msgs::srv::DetectMoreLoopClosures>(servicePrefix + "detect_more_loop_closures", std::bind(&CoreWrapper::detectMoreLoopClosuresCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	globalBundleAdjustmentSrv_ = this->create_service<rtabmap_msgs::srv::GlobalBundleAdjustment>(servicePrefix + "global_bundle_adjustment", std::bind(&CoreWrapper::globalBundleAdjustmentCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	cleanupLocalGridsSrv_ = this->create_service<rtabmap_msgs::srv::CleanupLocalGrids>(servicePrefix + "cleanup_local_grids", std::bind(&CoreWrapper::cleanupLocalGridsCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	setModeLocalizationSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "set_mode_localization", std::bind(&CoreWrapper::setModeLocalizationCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	setModeMappingSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "set_mode_mapping", std::bind(&CoreWrapper::setModeMappingCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+	if(!fixedLocalizationDatabase_)
+	{
+		resetSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "reset", std::bind(&CoreWrapper::resetRtabmapCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		loadDatabaseSrv_ = this->create_service<rtabmap_msgs::srv::LoadDatabase>(servicePrefix + "load_database", std::bind(&CoreWrapper::loadDatabaseCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		triggerNewMapSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "trigger_new_map", std::bind(&CoreWrapper::triggerNewMapCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		backupDatabase_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "backup", std::bind(&CoreWrapper::backupDatabaseCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		detectMoreLoopClosuresSrv_ = this->create_service<rtabmap_msgs::srv::DetectMoreLoopClosures>(servicePrefix + "detect_more_loop_closures", std::bind(&CoreWrapper::detectMoreLoopClosuresCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		globalBundleAdjustmentSrv_ = this->create_service<rtabmap_msgs::srv::GlobalBundleAdjustment>(servicePrefix + "global_bundle_adjustment", std::bind(&CoreWrapper::globalBundleAdjustmentCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		cleanupLocalGridsSrv_ = this->create_service<rtabmap_msgs::srv::CleanupLocalGrids>(servicePrefix + "cleanup_local_grids", std::bind(&CoreWrapper::cleanupLocalGridsCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		setModeLocalizationSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "set_mode_localization", std::bind(&CoreWrapper::setModeLocalizationCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		setModeMappingSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "set_mode_mapping", std::bind(&CoreWrapper::setModeMappingCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		setLabelSrv_ = this->create_service<rtabmap_msgs::srv::SetLabel>(servicePrefix + "set_label", std::bind(&CoreWrapper::setLabelCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		removeLabelSrv_ = this->create_service<rtabmap_msgs::srv::RemoveLabel>(servicePrefix + "remove_label", std::bind(&CoreWrapper::removeLabelCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+		addLinkSrv_ = this->create_service<rtabmap_msgs::srv::AddLink>(servicePrefix + "add_link", std::bind(&CoreWrapper::addLinkCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
+	}
 	getNodeDataSrv_ = this->create_service<rtabmap_msgs::srv::GetNodeData>(servicePrefix + "get_node_data", std::bind(&CoreWrapper::getNodeDataCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
 	getMapDataSrv_ = this->create_service<rtabmap_msgs::srv::GetMap>(servicePrefix + "get_map_data", std::bind(&CoreWrapper::getMapDataCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
 	getMapData2Srv_ = this->create_service<rtabmap_msgs::srv::GetMap2>(servicePrefix + "get_map_data2", std::bind(&CoreWrapper::getMapData2Callback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
@@ -684,10 +789,7 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 	getPlanNodesSrv_ = this->create_service<rtabmap_msgs::srv::GetPlan>(servicePrefix + "get_plan_nodes", std::bind(&CoreWrapper::getPlanNodesCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
 	setGoalSrv_ = this->create_service<rtabmap_msgs::srv::SetGoal>(servicePrefix + "set_goal", std::bind(&CoreWrapper::setGoalCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
 	cancelGoalSrv_ = this->create_service<std_srvs::srv::Empty>(servicePrefix + "cancel_goal", std::bind(&CoreWrapper::cancelGoalCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	setLabelSrv_ = this->create_service<rtabmap_msgs::srv::SetLabel>(servicePrefix + "set_label", std::bind(&CoreWrapper::setLabelCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
 	listLabelsSrv_ = this->create_service<rtabmap_msgs::srv::ListLabels>(servicePrefix + "list_labels", std::bind(&CoreWrapper::listLabelsCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	removeLabelSrv_ = this->create_service<rtabmap_msgs::srv::RemoveLabel>(servicePrefix + "remove_label", std::bind(&CoreWrapper::removeLabelCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
-	addLinkSrv_ = this->create_service<rtabmap_msgs::srv::AddLink>(servicePrefix + "add_link", std::bind(&CoreWrapper::addLinkCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
 	getNodesInRadiusSrv_ = this->create_service<rtabmap_msgs::srv::GetNodesInRadius>(servicePrefix + "get_nodes_in_radius", std::bind(&CoreWrapper::getNodesInRadiusCallback, this, std::placeholders::_1, std::placeholders::_2, std::placeholders::_3), rclcpp::ServicesQoS(), processingCallbackGroup_);
 
 #ifdef WITH_OCTOMAP_MSGS
@@ -851,7 +953,10 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 	std::vector<rclcpp::Parameter> rosParameters;
 	for(ParametersMap::iterator iter=parameters_.begin(); iter!=parameters_.end(); ++iter)
 	{
-		rosParameters.push_back(rclcpp::Parameter(iter->first, iter->second));
+		if(!fixedLocalizationDatabase_ || !isFixedDatabaseParameter(iter->first))
+		{
+			rosParameters.push_back(rclcpp::Parameter(iter->first, iter->second));
+		}
 	}
 	this->set_parameters(rosParameters);
 
@@ -922,6 +1027,11 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 					for(size_t i=0; i<event->changed_parameters.size(); ++i)
 					{
 						std::string key = event->changed_parameters[i].name;
+						// DDS 이벤트 본문은 읽기 전용 파라미터 검증을 거치지 않음.
+						if(fixedLocalizationDatabase_ && isFixedDatabaseParameter(key))
+						{
+							continue;
+						}
 						if(parameters_.find(key) != parameters_.end())
 						{
 							std::string vStr;
@@ -968,6 +1078,17 @@ CoreWrapper::CoreWrapper(const rclcpp::NodeOptions & options) :
 		on_parameter_event_callback,
 		rclcpp::QoS(rclcpp::QoSInitialization::from_rmw(rmw_qos_profile_parameter_events)),
 		paramOptions);
+
+	if(fixedLocalizationDatabase_)
+	{
+		for(const auto & key : kFixedDatabaseParameters)
+		{
+			this->declare_parameter(key, parameters_.at(key), readOnly, true);
+		}
+		// 초기화와 서비스 구성이 끝난 뒤에만 두 증거 값을 노출함.
+		this->declare_parameter("database_path", databasePath_, readOnly, true);
+		this->declare_parameter(kFixedLocalizationDatabase, true, readOnly, true);
+	}
 }
 
 CoreWrapper::~CoreWrapper()
@@ -977,6 +1098,12 @@ CoreWrapper::~CoreWrapper()
 		tfThreadRunning_ = false;
 		transformThread_->join();
 		delete transformThread_;
+	}
+
+	if(fixedLocalizationDatabase_)
+	{
+		rtabmap_.close(false);
+		return;
 	}
 
 	this->saveParameters(configPath_);
@@ -996,8 +1123,6 @@ CoreWrapper::~CoreWrapper()
 
 	rtabmap_.close();
 	printf("rtabmap: Saving database/long-term memory...done! (located at %s, %ld MB)\n", databasePath_.c_str(), UFile::length(databasePath_)/(1024*1024));
-
-	delete interOdomSync_;
 }
 
 void CoreWrapper::loadParameters(const std::string & configFile, ParametersMap & parameters)
