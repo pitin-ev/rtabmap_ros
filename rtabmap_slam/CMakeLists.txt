@@ -193,4 +193,20 @@ install(DIRECTORY include/
    FILES_MATCHING PATTERN "*.h"
 )
 
+if(BUILD_TESTING AND UNIX)
+  find_package(Python3 REQUIRED COMPONENTS Interpreter)
+  find_package(RTABMap REQUIRED COMPONENTS core)
+  find_package(ament_cmake_test REQUIRED)
+  add_executable(fixed_database_fixture test/fixed_database_fixture.cpp)
+  target_link_libraries(fixed_database_fixture PRIVATE rtabmap::core)
+  ament_add_test(fixed_localization_database
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    COMMAND ${Python3_EXECUTABLE} -B
+      ${CMAKE_CURRENT_SOURCE_DIR}/test/test_fixed_localization_database.py
+      $<TARGET_FILE:rtabmap_node> $<TARGET_FILE:fixed_database_fixture>
+      $<TARGET_FILE_DIR:rtabmap_slam_plugins>
+    TIMEOUT 120
+  )
+endif()
+
 ament_package()
